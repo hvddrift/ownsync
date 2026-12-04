@@ -4,7 +4,7 @@
 import { test, after } from "node:test";
 import assert from "node:assert/strict";
 import { createHash, webcrypto } from "node:crypto";
-import { decodeServer, encodeClient } from "../src/wire.ts";
+import { boundedBody, decodeServer, encodeClient } from "../src/wire.ts";
 import { SETUP_KEY, startDev } from "./devServer.ts";
 
 const dev = await startDev();
@@ -99,7 +99,7 @@ test("the setup key adds the first passkey: right key, in the window, once; stra
 	assert.ok(seen.usage.requestsToday > 0);
 	// A device goes by its random ID until the owner names it here; an empty name brings the ID back.
 	vault.ws.send(encodeClient({ t: "status", id: Uint8Array.of(0x3f, 0xa9, 0xc2, 0xe1), conflicts: 0, version: "0.1.1 mobile" }));
-	const named = async () => { for (let i = 0; i < 50; i++) { const d = (await call("/api/overview", undefined, { cookie: session.cookie! })).body.vaults[0]?.devices[0]; if (d) return d; await new Promise((r) => setTimeout(r, 50)); } };
+  const named = async () => { for (let i = 0; i < 50; i++) { const d = (await call("/api/overview", undefined, { cookie: session.cookie! })).body.vaults[0]?.devices[0]; if (d) return d; await new Promise((r) => setTimeout(r, 50)); } assert.fail("the named device row never appeared in /api/overview"); };
 	assert.deepEqual([(await named()).id, (await named()).label, (await named()).mobile], ["3FA9C2E1", "", true]);
 	const rename = (label: string, opts = { cookie: session.cookie! }) => call(`/api/vaults/${vault.id}/devices/3FA9C2E1/label`, { label }, opts);
 	assert.equal((await rename("My phone", { cookie: "" })).status, 401);
@@ -191,6 +191,17 @@ test("wrong setup keys lock out that connection (an IPv6 /64) after 10 in an hou
 	assert.deepEqual((await setup(SETUP_KEY, { ip: "2001:db8:0:8::1" })).body, { error: "used" }); // the next /64 gets the real answer
 });
 
+test("a correct setup key proof enrols even after a thousand wrong tries from distinct addresses", async () => {
+	const NEW = "proof-under-pressure-0123";
+	// A botnet sprays a thousand wrong proofs, each from its own address, against a fresh setup key.
+	const spray = (i: number) => setup(`wrong-guess-${i}`, { ip: `198.51.${Math.floor(i / 256)}.${i % 256}`, newKey: NEW });
+	for (let i = 0; i < 1000; i += 50) await Promise.all(Array.from({ length: 50 }, (_, k) => spray(i + k)));
+	// The real owner, from a clean address, still enrols: only the per-connection cap is the brake.
+	const good = await setup(NEW, { ip: "203.0.113.77", newKey: NEW });
+	assert.equal(good.status, 200);
+	assert.ok(good.body.token);
+});
+
 test("a new setup key (the owner redeployed) replaces every passkey and ends every session", async () => {
 	const NEW = "a-brand-new-setup-key";
 	const old = await OWNER_KEY.get((await call("/api/login/options", {})).body as { challenge: string });
@@ -205,4 +216,26 @@ test("a new setup key (the owner redeployed) replaces every passkey and ends eve
 	assert.equal((await call("/api/login/verify", { response: await OWNER_KEY.get((await call("/api/login/options", {})).body as { challenge: string }) })).status, 401);
 	assert.deepEqual((await call("/api/overview", undefined, { cookie: done.cookie! })).body.passkeys.map((p: { id: string }) => p.id), [fresh.id]);
 	assert.deepEqual((await setup(NEW, { newKey: NEW })).body, { error: "used" });
+});
+
+test("a body over 64 KB without a Content-Length is still refused, and boundedBody reads at most limit + 1 bytes", async () => {
+	// Chunked (no Content-Length), so the old header check never saw it: the cap is on bytes actually read.
+	const tooBig = new Uint8Array(64 * 1024 + 1);
+	const streamed = await fetch(`${ORIGIN}/api/vault-code`, {
+		method: "POST",
+		headers: { origin: ORIGIN },
+		body: new ReadableStream({ start(c) { c.enqueue(tooBig); c.close(); } }),
+		duplex: "half",
+	});
+	assert.equal(streamed.status, 413);
+	assert.deepEqual((await streamed.json().catch(() => ({}))), { error: "too large" });
+
+	// The reader every route now shares: a 1 MB stream yields its first 1025 bytes and nothing more.
+	const mega = new Uint8Array(1024 * 1024).fill(7);
+	const overflowing = new Request("http://x/", { method: "POST", body: new ReadableStream({ start(c) { c.enqueue(mega); } }), duplex: "half" });
+	const capped = await boundedBody(overflowing, 1024);
+	assert.equal(capped.length, 1025);
+	assert.deepEqual(capped, mega.subarray(0, 1025));
+	// A body under the limit arrives whole.
+	assert.deepEqual(await boundedBody(new Request("http://x/", { method: "POST", body: new Uint8Array([1, 2, 3]) }), 1024), new Uint8Array([1, 2, 3]));
 });

@@ -11,6 +11,8 @@ import {
 	verifyRegistrationResponse,
 } from "@simplewebauthn/server";
 import { COMMIT, REPO } from "./repo.generated";
+import { boundedBody } from "./wire";
+import { b64url, sha256 } from "./ownsync";
 
 // The integrator switches this on once automatic updates ship: the dashboard then says so.
 export const AUTO_UPDATE = true;
@@ -59,7 +61,7 @@ export interface VaultRpc {
 }
 
 /** The server's version, shown on the dashboard. */
-export const VERSION = "0.2.12";
+export const VERSION = "0.2.14";
 
 // Workers Free plan, from Cloudflare's pricing and limits pages (2026-11-13).
 export const LIMITS = { storageBytes: 5e9, vaultBytes: 1e9, requestsPerDay: 100_000, rowsWrittenPerDay: 100_000 };
@@ -80,8 +82,8 @@ const LATEST_MS = 12 * 60 * 60 * 1000;
 const SESSION_MS = 12 * 60 * 60 * 1000, CHALLENGE_MS = 5 * 60 * 1000, ENROL_MS = 10 * 60 * 1000, MAX_ENROLMENTS = 5;
 // The setup key works this long after a deploy; then only a new SETUP_KEY (a new deploy) opens it again.
 export const SETUP_WINDOW_MS = 10 * 60 * 1000;
-// Wrong setup keys per connection per hour, and from everywhere together: only a large botnet reaches the second.
-const MAX_TRIES = 10, MAX_TRIES_ALL = 1000, LOCK_MS = 60 * 60 * 1000;
+// Wrong setup keys per connection per hour: this cap alone is the guess-rate brake.
+const MAX_TRIES = 10, LOCK_MS = 60 * 60 * 1000;
 const COOKIE = "__Host-vs";
 const UNKNOWN_PASSKEY = "That passkey isn't one this dashboard knows.";
 const LOST_AFTER_MS = 30 * 24 * 60 * 60 * 1000;
@@ -89,10 +91,7 @@ const LOST_AFTER_MS = 30 * 24 * 60 * 60 * 1000;
 const PURPOSE = { enrol: 1, login: 2, confirm: 3, add: 4 } as const;
 type Purpose = keyof typeof PURPOSE;
 
-const enc = new TextEncoder();
-const b64url = (b: Uint8Array) => btoa(String.fromCharCode(...b)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 const unb64url = (s: string) => Uint8Array.from(atob(s.replace(/-/g, "+").replace(/_/g, "/")), (c) => c.charCodeAt(0));
-const sha256 = async (b: Uint8Array | string) => new Uint8Array(await crypto.subtle.digest("SHA-256", typeof b === "string" ? enc.encode(b) : b));
 const same = (a: Uint8Array, b: Uint8Array) => a.length === b.length && crypto.subtle.timingSafeEqual(a, b);
 const json = (body: unknown, status = 200, headers: HeadersInit = {}) => Response.json(body, { status, headers: { "cache-control": "no-store", ...headers } });
 const fail = (status: number, error: string) => json({ error }, status);
@@ -132,8 +131,10 @@ export class Dashboard {
 		// Wrong tries count against the setup key they were made against: setting a new one starts afresh.
 		this.sql.exec("DELETE FROM tries WHERE at < ? OR key != ?", now - LOCK_MS, setupKey);
 		const mine = this.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM tries WHERE who = ?", who).one().n;
-		const all = this.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM tries").one().n;
-		if (mine >= MAX_TRIES || all >= MAX_TRIES_ALL) return { error: "locked" };
+		// The per-/64 cap alone is the brake: it bounds any single network's guess rate, a distributed attacker's
+		// aggregate rate is bounded by their footprint, and the proof is a constant-time equality against a 12+
+		// character passphrase — a global cap only ever rejected the legitimate owner.
+		if (mine >= MAX_TRIES) return { error: "locked" };
 		if (!same(given, expected)) {
 			this.sql.exec("INSERT INTO tries (at, key, who) VALUES (?, ?, ?)", now, setupKey, who);
 			return { error: "wrong key" };
@@ -148,6 +149,14 @@ export class Dashboard {
 		return { token: b64url(token) };
 	}
 
+	// The shared shape of the vault-scoped routes: the vault must exist, and an RPC error becomes an HTTP one.
+	// The refusal status stays per-route (move 409, the rest 400) because the dashboard's tests pin it.
+	private vaultRoute(m: RegExpMatchArray, fn: (vault: VaultRpc) => Promise<unknown>, refusal = 409): Promise<Response> {
+		const id = m[1]!;
+		if (!this.vaults().some((v) => v.id === id)) return Promise.resolve(fail(404, "no such vault"));
+		return fn(this.vault(id)).then((r) => "error" in (r as { error?: string }) ? fail(refusal, (r as { error: string }).error) : json(r));
+	}
+
 	async handle(req: Request): Promise<Response> {
 		const url = new URL(req.url), path = url.pathname, site = this.site();
 		if (req.method === "GET" && path === "/api/overview") {
@@ -155,9 +164,10 @@ export class Dashboard {
 			return session ? json(await this.overview(session, site!)) : fail(401, "signed out");
 		}
 		if (req.method !== "POST") return fail(405, "method not allowed");
-		const length = Number(req.headers.get("content-length") ?? 0);
-		if (length > 64 * 1024) return fail(413, "too large");
-		const body = (await req.json().catch(() => ({}))) as Record<string, unknown>;
+		const bytes = await boundedBody(req, 64 * 1024);
+		if (bytes.length > 64 * 1024) return fail(413, "too large");
+		let body: Record<string, unknown>;
+		try { body = JSON.parse(new TextDecoder().decode(bytes)) as Record<string, unknown>; } catch { body = {}; }
 		const origin = req.headers.get("origin");
 
 		// Adding the first passkey, with a token the setup key gave. A new setup key replaces every passkey: whoever
@@ -203,51 +213,30 @@ export class Dashboard {
 		const session = await this.session(req);
 		if (!session) return fail(401, "signed out");
 		const label = path.match(/^\/api\/vaults\/([0-9a-f]{32})\/label$/);
-		if (label) {
-			if (!this.vaults().some((v) => v.id === label[1])) return fail(404, "no such vault");
+		if (label) return this.vaultRoute(label, async () => {
 			this.sql.exec("UPDATE vaults SET label = ? WHERE id = ?", String(body.label ?? "").trim().slice(0, 40), label[1]!);
-			return json({ ok: true });
-		}
+			return { ok: true };
+		});
 		// A name the owner gives a device here (the random ID stays its name otherwise). Typed on this page, so
 		// stored readable, like a vault's label: devices never send their names to the server.
 		const device = path.match(/^\/api\/vaults\/([0-9a-f]{32})\/devices\/([0-9A-F]{8})\/label$/);
-		if (device) {
-			if (!this.vaults().some((v) => v.id === device[1])) return fail(404, "no such vault");
+		if (device) return this.vaultRoute(device, async () => {
 			const name = String(body.label ?? "").trim().slice(0, 40);
 			if (name) this.sql.exec("INSERT OR REPLACE INTO device_labels (vault, device, label) VALUES (?, ?, ?)", device[1]!, device[2]!, name);
 			else this.sql.exec("DELETE FROM device_labels WHERE vault = ? AND device = ?", device[1]!, device[2]!);
-			return json({ ok: true });
-		}
+			return { ok: true };
+		});
 		const move = path.match(/^\/api\/vaults\/([0-9a-f]{32})\/move$/);
-		if (move) {
-			if (!this.vaults().some(v => v.id === move[1])) return fail(404, "no such vault");
-			const result = await this.vault(move[1]!).moveOwner(String(body.op), Number(body.generation), String(body.id ?? ""), move[1]!);
-			return "error" in result ? fail(409, String(result.error)) : json(result);
-		}
+		if (move) return this.vaultRoute(move, (v) => v.moveOwner(String(body.op), Number(body.generation), String(body.id ?? ""), move[1]!));
 		// Clean up (DESIGN.md section 10): what can be removed, and removing it. The Vault checks the ranges on its own clock.
 		const cleanup = path.match(/^\/api\/vaults\/([0-9a-f]{32})\/cleanup(\/sizes)?$/);
-		if (cleanup) {
-			if (!this.vaults().some((v) => v.id === cleanup[1])) return fail(404, "no such vault");
-			const vault = this.vault(cleanup[1]!);
-			if (cleanup[2]) return json(await vault.cleanupSizes());
-			const result = await vault.cleanUp(body.ranges, body.zone, body.months);
-			return "error" in result ? fail(400, result.error) : json(result);
-		}
+		if (cleanup) return this.vaultRoute(cleanup, (v) => cleanup[2] ? v.cleanupSizes() : v.cleanUp(body.ranges, body.zone, body.months), 400);
 		// Daily vault snapshots and history backup, for every device of the vault. Turning one off deletes nothing.
 		const settings = path.match(/^\/api\/vaults\/([0-9a-f]{32})\/settings$/);
-		if (settings) {
-			if (!this.vaults().some((v) => v.id === settings[1])) return fail(404, "no such vault");
-			const result = await this.vault(settings[1]!).setSettings(body);
-			return "error" in result ? fail(400, result.error) : json(result);
-		}
+		if (settings) return this.vaultRoute(settings, (v) => v.setSettings(body), 400);
 		// Delete history backups, or all vault snapshots: everything of that kind on the Worker. Devices keep their notes.
 		const clear = path.match(/^\/api\/vaults\/([0-9a-f]{32})\/(history|snapshots)\/clear$/);
-		if (clear) {
-			if (!this.vaults().some((v) => v.id === clear[1])) return fail(404, "no such vault");
-			const vault = this.vault(clear[1]!);
-			const result = clear[2] === "history" ? await vault.clearHistory() : await vault.clearSnapshots();
-			return "error" in result ? fail(400, result.error) : json(result);
-		}
+		if (clear) return this.vaultRoute(clear, (v) => clear[2] === "history" ? v.clearHistory() : v.clearSnapshots(), 400);
 		if (path === "/api/vault-code") {
 			const owner = await this.mint();
 			return json({ code: `${site.origin}#${owner}`, link: `obsidian://ownsync-setup?${new URLSearchParams({ host: site.origin, code: owner })}` });
@@ -276,7 +265,11 @@ export class Dashboard {
 		const row = this.sql.exec<{ version: string; checked: number }>("SELECT version, checked FROM latest").toArray()[0];
 		if (row && Date.now() - row.checked < LATEST_MS) return row.version || null;
 		const version = await self.fetch("https://api.github.com/repos/humanglitch191/ownsync/releases/latest", { headers: { "user-agent": "ownsync-server", accept: "application/vnd.github+json" }, signal: AbortSignal.timeout(3000) })
-			.then(async (r) => (r.ok ? String(((await r.json()) as { tag_name?: string }).tag_name ?? "") : ""), () => "");
+			.then(async (r) => {
+				if (!r.ok) return "";
+				const release: unknown = await r.json();
+				return release && typeof release === "object" && "tag_name" in release ? String(release.tag_name ?? "") : "";
+			}, () => "");
 		this.sql.exec("INSERT OR REPLACE INTO latest (id, version, checked) VALUES (0, ?, ?)", /^\d+\.\d+\.\d+$/.test(version) ? version : (row?.version ?? ""), Date.now());
 		return (/^\d+\.\d+\.\d+$/.test(version) ? version : row?.version) || null;
 	}

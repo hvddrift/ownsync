@@ -1,16 +1,13 @@
-import { CLOSE, MAX_ENVELOPE, validClientSize } from "./wire";
+import { MAX_ENVELOPE, validClientSize } from "./wire";
 import { ItemStore, storageRefusal, type RecoveryPolicy } from "./items";
-import { decodeClashPage, decodeItemClient, encodeItemServer, ItemSizeError, writeRefusal, type ItemServerFrame } from "./itemsCodec";
+import { decodeClashPage, decodeItemClient, decodeVersionsPage, encodeItemServer, ItemSizeError, writeRefusal, type ItemServerFrame } from "./itemsCodec";
 export * from "./itemsCodec";
 
-const PAGE_ROWS = 400; // Same page allowance as the existing Vault.
+// One catch-up page (rows and bytes), shared by the Vault's records and the item engine's lists.
+export const PAGE_ROWS = 400;
+export const PAGE_BYTES = 4 * 1024 * 1024;
 const ITEM_HEADER_BYTES = 1 + 3 * 16 + 32 + 1 + 4 * 8 + 2 * 4;
 export const itemEngineOffered = (r: Request) => new URL(r.url).searchParams.get("engine") === "2";
-export function requireItemEngine(engineVault: boolean, r: Request, ws: WebSocket) {
-	if (!engineVault || itemEngineOffered(r)) return true;
-	ws.close(CLOSE.updateNeeded, "Update needed");
-	return false;
-}
 
 type IO = { epoch(): number; recovery: RecoveryPolicy; send(f: ItemServerFrame): void; others(f: ItemServerFrame): void };
 function oversizeReply(store: ItemStore, bytes: Uint8Array, epoch: number) {
@@ -35,6 +32,20 @@ export function dispatchItemFrame(store: ItemStore, bytes: Uint8Array, io: IO) {
 			size += length;
 		}
 		return io.send({ t: "versionsDone", item: after.item });
+	}
+	const resume = decodeVersionsPage(bytes);
+	if (resume) {
+		// The same page allowance as the clash listing; the cursor is the last row sent.
+		let rows = 0, size = 0, cursor = { item: resume.item, rev: resume.rev, n: resume.n };
+		for (const v of store.versions(resume.item, io.recovery, cursor)) {
+			const length = 53 + v.reason.length; // a versionInfo frame: fixed fields plus the reason text
+			if (rows && (rows >= PAGE_ROWS || size + length > MAX_ENVELOPE)) return io.send({ t: "versionsMore", ...cursor });
+			io.send({ t: "versionInfo", ...v });
+			rows++;
+			size += length;
+			cursor = { item: resume.item, rev: v.rev, n: v.n };
+		}
+		return io.send({ t: "versionsDone", item: resume.item });
 	}
 	let f;
 	try { f = decodeItemClient(bytes); }

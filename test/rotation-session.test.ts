@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { registerHooks } from "node:module";
 import ts from "typescript";
-import { CLOSE, encodeServer, decodeServer, encodeClient, type ClientFrame } from "../src/wire.ts";
+import { CLOSE, decodeServer, encodeClient, type ClientFrame, type ServerFrame } from "../src/wire.ts";
 
 const hooks = registerHooks({resolve(specifier, context, next) {
 	if (specifier === "cloudflare:workers") return {url:"data:text/javascript,export class DurableObject { constructor(ctx, env) {this.ctx=ctx; this.env=env} }", shortCircuit:true};
@@ -22,38 +22,63 @@ const {Vault} = await import("../src/index.ts");
 const {encodeItemClient} = await import("../src/itemsCodec.ts");
 hooks.deregister();
 
-for (const operation of ["reseal", "migrationEstimate"] as const) for (const rotatedHere of [true, false]) {
-	test(operation + " resumes after rotation on " + (rotatedHere ? "this socket" : "another socket"), async () => {
+function legacyVault(otherVaultWritesToday: () => Promise<number>, migrated = false) {
+	const oldToken = "previous token";
+	const vault: InstanceType<typeof Vault> = Object.assign(Object.create(Vault.prototype), {
+		token: oldToken, migrated,
+		env: { OWNER: { idFromName: () => "owner", get: () => ({ otherVaultWritesToday }) } },
+		// Omit peer close notifications so the resumed handler must enforce authorization itself.
+		ctx: { getWebSockets: () => [], storage: { transactionSync: (run: () => void) => run() } },
+		sql: { exec: () => ({ one: () => ({ n: 0 }), toArray: () => [] }) },
+		count() {}, write() {}, sendRecords() {}, rowsWrittenToday: () => 0,
+	});
+	function socket() {
+		let attachment = { token: oldToken, table: "table session", live: false };
+		const closes: number[] = [], replies: ServerFrame[] = [];
+		return { closes, replies, deserializeAttachment: () => structuredClone(attachment),
+			serializeAttachment(value: typeof attachment) { attachment = structuredClone(value); },
+			send(bytes: Uint8Array) { replies.push(decodeServer(bytes)); }, close(code: number) { closes.push(code); } };
+	}
+	const handle = (ws: ReturnType<typeof socket>, frame: ClientFrame) =>
+		vault.webSocketMessage(ws as never, encodeClient(frame).buffer as ArrayBuffer);
+	return { socket, handle };
+}
+
+test("a legacy reseal closes update-needed without asking the owner", async () => {
+	let asked = false;
+	const { socket, handle } = legacyVault(async () => { asked = true; return 0; }, true);
+	const sender = socket();
+	const id = new Uint8Array(16);
+	await handle(sender, { t: "reseal", base: 1, req: id, file: id, record: id });
+	assert.deepEqual(sender.closes, [CLOSE.updateNeeded]);
+	assert.deepEqual(sender.replies, []);
+	assert.equal(asked, false);
+});
+
+for (const rotatedHere of [true, false]) {
+	test(`migrationEstimate resumes after rotation on ${rotatedHere ? "this socket" : "another socket"}`, async () => {
 		const entered = Promise.withResolvers<void>(), usage = Promise.withResolvers<number>();
-		const oldToken = "previous token", tokenHash = crypto.getRandomValues(new Uint8Array(32));
-		const vault = Object.assign(Object.create(Vault.prototype), {
-			token:oldToken, migrated:operation === "reseal",
-			env:{OWNER:{idFromName:() => "owner", get:() => ({otherVaultWritesToday() { entered.resolve(); return usage.promise; }})}},
-			ctx:{getWebSockets:() => [], storage:{transactionSync:(run:()=>void) => run()}}, sql:{exec:() => ({one:() => ({n:0})})},
-			count() {}, write() {}, sendRecords() {}, rowsWrittenToday:() => 0,
-			changeAttachment(ws: WebSocket, f: Extract<ClientFrame,{t:"reseal"}>) {
-				ws.send(encodeServer({t:"ok", req:f.req, seq:f.base}));
-			},
-		});
-		function socket() {
-			let attachment = {token:oldToken, table:"table session", live:false};
-			const closes: number[] = [], replies: string[] = [];
-			return {closes, replies, deserializeAttachment:() => structuredClone(attachment),
-				serializeAttachment:(a:typeof attachment) => { attachment = structuredClone(a); },
-				send:(bytes:Uint8Array) => replies.push(decodeServer(bytes).t), close:(code:number) => closes.push(code)};
-		}
+		const { socket, handle } = legacyVault(() => { entered.resolve(); return usage.promise; });
 		const sender = socket(), rotating = rotatedHere ? sender : socket();
-		const id = new Uint8Array(16);
-		const handle = (ws: ReturnType<typeof socket>, frame:ClientFrame) => vault.webSocketMessage(ws, encodeClient(frame).buffer);
-		const pending = handle(sender, operation === "reseal" ? {t:operation, base:1, req:id, file:id, record:id} : {t:operation, writes:1});
-		await entered.promise;
-		await handle(rotating, {t:"rotate", number:0, tokenHash, recovery:new Uint8Array(), blob:id});
-		assert.equal(rotating.deserializeAttachment().token, Buffer.from(tokenHash).toString("hex"));
-		usage.resolve(0);
+		const estimate = { t: "migrationEstimate", writes: 1 } as const;
+		const budget = { t: "migrationBudget", allowed: true };
+		const pending = handle(sender, estimate);
+		try {
+			const first = await Promise.race([entered.promise.then(() => "entered"), pending.then(() => "returned")]);
+			assert.equal(first, "entered", "estimate enters the owner RPC before returning");
+			assert.deepEqual(sender.closes, []);
+			assert.deepEqual(sender.replies, [], "estimate is suspended on the owner RPC");
+			const tokenHash = crypto.getRandomValues(new Uint8Array(32));
+			await handle(rotating, { t: "rotate", number: 0, tokenHash, recovery: new Uint8Array(), blob: new Uint8Array(16) });
+			assert.equal(rotating.deserializeAttachment().token, Buffer.from(tokenHash).toString("hex"));
+			assert.deepEqual(sender.replies, [], "rotation completes before the owner replies");
+		} finally { usage.resolve(0); }
 		await pending;
+		assert.deepEqual(sender.replies, rotatedHere ? [budget] : [], "a stale socket must receive no budget");
 		assert.deepEqual(sender.closes, rotatedHere ? [] : [CLOSE.unauthorized]);
-		assert.deepEqual(sender.replies, rotatedHere ? [operation === "reseal" ? "ok" : "migrationBudget"] : []);
-		assert.equal(rotating.deserializeAttachment().token, Buffer.from(tokenHash).toString("hex"));
+		await handle(rotating, estimate);
+		assert.deepEqual(rotating.replies, rotatedHere ? [budget, budget] : [budget]);
+		assert.deepEqual(rotating.closes, []);
 	});
 }
 

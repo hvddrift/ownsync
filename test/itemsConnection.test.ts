@@ -38,7 +38,7 @@ async function until(check: () => boolean, why: string) {
 async function fresh(setting: string, vmk = random(), epoch = 0, pin?: unknown) {
 	return VaultKeys.fresh(setting, {save: async () => {}, saveRing() {}}, {}, new Map([[epoch, vmk]]), pin);
 }
-function device(t: TestContext, keys: InstanceType<typeof VaultKeys>, owner?: Uint8Array) {
+function device(t: TestContext, keys: InstanceType<typeof VaultKeys>, owner?: Uint8Array, report?: { version: string; worker(): string | undefined }) {
 	const frames: ItemServerFrame[] = [], states: string[] = [], cursors: number[] = [], errors: unknown[] = [];
 	let seq = 0;
 	const link = new EngineConnection(host, keys, {
@@ -46,7 +46,7 @@ function device(t: TestContext, keys: InstanceType<typeof VaultKeys>, owner?: Ui
 		receive: async (f: ItemServerFrame) => { await Promise.resolve(); frames.push(f); },
 		defer: (_f: ItemServerFrame, e: unknown) => { throw e; },
 		status: (s: string) => states.push(s), problem: (e: unknown) => errors.push(e),
-	}, owner);
+	}, owner, report);
 	t.after(() => { link.disconnect(); assert.deepEqual(errors, []); });
 	link.connect();
 	const synced = () => until(() => states.at(-1) === "synced", "expected sync, got " + states);
@@ -129,6 +129,20 @@ test("admission, two devices, sealed operations, removal and the legacy gate", {
 	assert.ok(!b.frames.some(f=>f.t==="item" && f.item===id(2)));
 });
 
+// The dashboard's device list depends on the legacy status frame; since 0.2.7 only the engine client
+// reports, so its dispatch must take the frame (an engine vault's devices report no other way).
+test("an engine connection books its device for the dashboard right after hello", {timeout:30000}, async t => {
+	const setting = crypto.randomUUID(), keys = await fresh(setting), owner = Buffer.from(await claim(host), "hex");
+	const vault = Buffer.from(keys.vaultId).toString("hex");
+	const a = device(t, keys, owner, {version: "9.9.9-test mobile notes-only", worker: () => "0.2.13"});
+	await a.synced();
+	const short = Array.from(keys.me.id.subarray(0, 4), b => b.toString(16).padStart(2, "0")).join("").toUpperCase();
+	let row: Awaited<ReturnType<typeof stats>>["devices"][number] | undefined;
+	for (let i = 0; i < 800 && !row; i++) { row = (await stats(host, vault)).devices.find(d => d.id === short); if (!row) await delay(10); }
+	assert.ok(row, "the device never appeared on the dashboard");
+	assert.deepEqual([row.online, row.version, row.conflicts, row.mobile, row.notesOnly], [true, "9.9.9-test", 0, true, true]);
+});
+
 test("lost answer, ordered delivery, and a reconnect inside the second page", {timeout:30000}, async t=>{
 	let lose = true, interrupt = false;
 	drop(t, f=>{
@@ -194,21 +208,36 @@ test("an engine-capable connection gets 4005 on a legacy vault and leaves its ma
 	const keys=await fresh(crypto.randomUUID());
 	const token=await keys.token(), owner=Buffer.from(await claim(host),"hex");
 	const url=host.replace("http","ws")+"/vault/"+Buffer.from(keys.vaultId).toString("hex");
+	const directory=join(dev.persistDir,"v3/do/ownsync-Vault");
+	const before=new Set(existsSync(directory)?readdirSync(directory):[]);
 	const ws=new WebSocket(url);
 	t.after(()=>ws.close());
 	ws.binaryType="arraybuffer";
-	const answer=()=>new Promise<Uint8Array>(resolve=>ws.onmessage=e=>resolve(new Uint8Array(e.data)));
 	await new Promise<void>(resolve=>ws.onopen=()=>resolve());
-	const first=answer();
+	const closed=new Promise<number>(resolve=>ws.addEventListener("close",e=>resolve((e as CloseEvent).code),{once:true}));
+	const {decodeServer,CLOSE}=await import("../src/wire.ts");
 	ws.send(encodeClient({t:"hello",token,owner}));
+	// A legacy write is refused now (plan 023): the update-needed close instead of an ack.
 	ws.send(encodeClient({t:"publish",id:1,doc:new Uint8Array(16),envelope:sealed(6)}));
-	const {decodeServer}=await import("../src/wire.ts");
-	assert.deepEqual(decodeServer(await first),{t:"ack",id:1,seq:1});
+	assert.equal(await closed,CLOSE.updateNeeded);
 	assert.deepEqual((await fetchRecords(host,keys.vaultId)).records,[]);
 	const b=device(t,keys);
 	await until(()=>b.states.at(-1)==="update needed","4005 on legacy vault");
-	const next=answer();
-	ws.send(encodeClient({t:"subscribe",after:0}));
+	// The refused write stored nothing: the entry the read-back checks is a fixture, seeded straight
+	// into the vault's own database the way the server suite seeds one (nothing legacy writes it).
+	const file=readdirSync(directory).find(f=>!before.has(f)&&/^[a-f0-9]{64}\.sqlite$/.test(f));
+	assert.ok(file);
+	const db=new DatabaseSync(join(directory,file!));
+	t.after(()=>db.close());
+	db.prepare("INSERT INTO entries (seq, doc, snapshot, envelope) VALUES (1, ?, 0, ?)").run(new Uint8Array(16),sealed(6));
+	const reader=new WebSocket(url);
+	t.after(()=>reader.close());
+	reader.binaryType="arraybuffer";
+	const read=()=>new Promise<Uint8Array>(resolve=>reader.onmessage=e=>resolve(new Uint8Array(e.data)));
+	await new Promise<void>(resolve=>reader.onopen=()=>resolve());
+	const next=read();
+	reader.send(encodeClient({t:"hello",token}));
+	reader.send(encodeClient({t:"subscribe",after:0}));
 	const row=decodeServer(await next);
 	assert.ok(row.t==="entry"); assert.deepEqual(row.envelope,sealed(6));
 });

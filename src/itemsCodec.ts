@@ -34,6 +34,9 @@ export function unpackRefs(data: Uint8Array): Pointer[] {
 
 type Field = "putFlags" | "id" | "tag" | "uint" | "bool" | "blob" | "text" | "refs" | "tags" | "currentHead";
 type Shape = { readonly [field: string]: Field | Shape | readonly [Shape] };
+function isList(field: Shape | readonly [Shape]): field is readonly [Shape] {
+	return Array.isArray(field);
+}
 type Value<F> = F extends "id" | "tag" | "text" ? string : F extends "uint" ? number : F extends "bool" | "putFlags" ? boolean :
 	F extends "currentHead" ? Head | null : F extends "blob" ? Uint8Array : F extends "refs" ? Pointer[] : F extends "tags" ? string[] :
 	F extends readonly [infer S] ? ItemList<Value<S>> : F extends Shape ? { -readonly [K in keyof F]: Value<F[K]> } : never;
@@ -57,10 +60,17 @@ const server = {
 	chunk: { id: "tag", sealed: "blob" }, chunkMissing: { id: "tag" }, chunkAnswer: { id: "tag", reason: "text" },
 	snapshot: { ...snapshot, at: "uint" }, snapshotsDone: {}, snapshotAnswer: { id: "id", reason: "text" },
 	relay: { item: "id", sealed: "blob" },
+	// Appended last (code 176): never renumber the entries above. The rotation answer table
+	// begins at 176 in its own code space, so this one code is shared; isItemServerFrame
+	// tells the two apart by frame length.
+	versionsMore: { item: "id", ...key },
 } as const satisfies Record<string, Shape>;
 type SnapshotParts<F> = F extends { t: "snapshotPut" | "snapshot" } ? F & { part?: number; count?: number } :
 	F extends { t: "snapshots" } ? F & { id?: string; part?: number } : F;
-export type ItemClientFrame = SnapshotParts<Frames<typeof client>>;
+// A paged versions request on its own code, with the clash page's keyset cursor style.
+// The plain versions frame is unchanged so pre-paging plugins keep their exact wire form.
+export type VersionsPage = { t: "versionsPage"; item: string; rev: number; n: number };
+export type ItemClientFrame = SnapshotParts<Frames<typeof client>> | VersionsPage;
 export type ItemServerFrame = SnapshotParts<Frames<typeof server>>;
 
 // Codes run in declaration order in this protocol version. The legacy wire ends below 128.
@@ -124,11 +134,11 @@ class Writer {
 					break;
 				}
 				default:
-					if (Array.isArray(f)) {
+					if (isList(f)) {
 						const list = v as ItemList<Record<string, unknown>>;
 						this.uint(list.length, 4);
 						for (const entry of list) this.object(f[0], entry);
-					} else this.object(f as Shape, v as Record<string, unknown>);
+					} else this.object(f, v as Record<string, unknown>);
 			}
 		}
 	}
@@ -224,7 +234,7 @@ class Reader {
 					break;
 				}
 				default:
-					result[k] = Array.isArray(f) ? this.list(f[0]) : this.object(f as Shape);
+					result[k] = isList(f) ? this.list(f[0]) : this.object(f);
 			}
 		}
 		return result;
@@ -236,7 +246,7 @@ function encode(shapes: Record<string, Shape>, base: number, f: { t: string }) {
 	if (!shape) throw new RangeError("unknown frame");
 	const w = new Writer();
 	w.uint(base + Object.keys(shapes).indexOf(f.t), 1);
-	w.object(shape, f as Record<string, unknown>);
+	w.object(shape, f);
 	return w.finish();
 }
 function decode<S extends Record<string, Shape>>(shapes: S, base: number, b: Uint8Array): Frames<S> {
@@ -249,6 +259,7 @@ function decode<S extends Record<string, Shape>>(shapes: S, base: number, b: Uin
 // A single-part snapshot keeps the original frame. A multipart frame ends in
 // its zero-based part and total. Listing returns part zero; other parts are pulled.
 function encodeItem(shapes: Record<string, Shape>, base: number, f: ItemClientFrame | ItemServerFrame) {
+	if (f.t === "versionsPage") return encode(versionsPage, 140, f);
 	const bytes = encode(shapes, base, f);
 	if (f.t !== "snapshotPut" && f.t !== "snapshot" && f.t !== "snapshots") return bytes;
 	const trailer = f.t === "snapshots" ? f.id : f.count;
@@ -305,8 +316,14 @@ export function* snapshotPages(s: Omit<Extract<ItemClientFrame,{t:"snapshotPut"}
 		yield {...s, refs:page, ...(count>1 ? {part,count} : {}), ...(part ? {names:new Uint8Array(), chunks:[]} : {})};
 	}
 }
-export const isItemServerFrame = (b: Uint8Array) => b[0] !== undefined && b[0] >= SERVER_BASE && b[0] < SERVER_BASE + Object.keys(server).length;
-export const isItemClientFrame = (b: Uint8Array) => b[0] !== undefined && b[0] >= CLIENT_BASE && b[0] < CLIENT_BASE + Object.keys(client).length;
+// versionsMore shares code 176 with the rotation list answer (the rotation table's own
+// base): the two never meet on one socket, and the length split is exact — a paged
+// versions reply is always 33 bytes, a rotation list answer never is — the same split
+// decodeClashPage makes on code 130.
+export const isItemServerFrame = (b: Uint8Array) => b[0] !== undefined && b[0] >= SERVER_BASE && b[0] < SERVER_BASE + Object.keys(server).length &&
+	(b[0] !== SERVER_BASE + Object.keys(server).indexOf("versionsMore") || b.length === 33);
+export const isItemClientFrame = (b: Uint8Array) => b[0] !== undefined &&
+	(b[0] >= CLIENT_BASE && b[0] < CLIENT_BASE + Object.keys(client).length || b[0] === 140);
 
 // Read only the fixed prefix, including for a put larger than the frame allowance.
 export function writeRefusal(bytes: Uint8Array, reason: string, epoch?: number, current?: (id: string) => Head | undefined): ItemServerFrame | undefined {
@@ -327,6 +344,13 @@ export function writeRefusal(bytes: Uint8Array, reason: string, epoch?: number, 
 const clashPage = { versions: { item: "id", rev: "uint", n: "uint" } } as const;
 export const encodeClashPage = (after: { item: string; rev: number; n: number }) => encode(clashPage, 130, { t: "versions", ...after });
 export const decodeClashPage = (bytes: Uint8Array) => bytes[0] === 130 && bytes.length === 33 ? decode(clashPage, 130, bytes) : undefined;
+
+// A paged versions request with the same keyset cursor style, on its own code: the clash
+// page above already owns the plain versions code with this 33-byte form. Code 140 follows
+// the rotation requests (138-139) at the end of the client code space.
+const versionsPage = { versionsPage: { item: "id", ...key } } as const;
+export const encodeVersionsPage = (after: { item: string; rev: number; n: number }) => encode(versionsPage, 140, { t: "versionsPage", ...after });
+export const decodeVersionsPage = (bytes: Uint8Array) => bytes[0] === 140 && bytes.length === 33 ? decode(versionsPage, 140, bytes) : undefined;
 
 const listRef = { epoch: "uint", opening: "tag", seq: "uint", chunks: "tags" } as const;
 export type RotationRef = { epoch: number; opening: string; seq: number; chunks: string[] };

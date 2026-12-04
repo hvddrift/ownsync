@@ -2,7 +2,7 @@ import type { RotationRef } from "./itemsCodec";
 import { CHUNK_OVERHEAD, MAX_CHUNK, MAX_ENVELOPE, MAX_MARK } from "./wire";
 import { CHUNK_GRACE, DAY, DELETED_DAYS, FILE_BYTES, HISTORY_BYTES, HISTORY_COUNT, WINDOW, expiredSnapshots, type Snapshot } from "./itemsHistory";
 
-import { snapshotPageCapacity, packRefs, unpackRefs, type Content, type Put, type Head, type PutAnswer, type VersionInfo } from "./itemsCodec";
+import { snapshotPageCapacity, packRefs, unpackRefs, type Content, type Put, type Head, type PutAnswer, type VersionInfo, type VersionKey } from "./itemsCodec";
 export { packRefs, unpackRefs, type Content, type Head, type ItemList, type Put, type PutAnswer, type VersionInfo, type VersionKey } from "./itemsCodec";
 export type RecoveryPolicy = boolean | (() => boolean);
 const recoveryEnabled = (policy: RecoveryPolicy) => typeof policy === "function" ? policy() : policy;
@@ -10,9 +10,17 @@ export type Metrics = (read: number, written: number, sql?: string) => void;
 type HeadRow = { item: string; rev: number; seq: number; at: number; inc: string; op: string; path: string; deleted: number; epoch: number; head: ArrayBuffer; chunks: string; size: number };
 type SnapshotRow = { part: number; count: number; id: string; epoch: number; at: number; refs: ArrayBuffer; names: ArrayBuffer; chunks: string };
 const fields = "item,rev,seq,at,inc,op,path,deleted,epoch,head,chunks,size";
+function isStringList(value: unknown): value is string[] {
+	return Array.isArray(value) && value.every((entry: unknown) => typeof entry === "string");
+}
+function readChunks(json: string): string[] {
+	const chunks: unknown = JSON.parse(json);
+	if (!isStringList(chunks)) throw Error("Invalid stored chunk list");
+	return chunks;
+}
 const headFrom = (r: HeadRow): Head => ({
 	item: r.item, rev: r.rev, seq: r.seq, at: r.at, inc: r.inc, op: r.op, path: r.path,
-	deleted: !!r.deleted, epoch: r.epoch, head: new Uint8Array(r.head), chunks: JSON.parse(r.chunks),
+	deleted: !!r.deleted, epoch: r.epoch, head: new Uint8Array(r.head), chunks: readChunks(r.chunks),
 });
 function expiredVersion(reason: string, saved: number, now: number, recovery: boolean) {
 	const days = reason === "deleted" ? DELETED_DAYS : recovery ? 30 : 7;
@@ -90,7 +98,14 @@ export class ItemStore {
 	}
 	rotationList(): RotationRef | undefined {
 		const row = this.query<{ value: string }>("SELECT value FROM settings WHERE key='engineHeadList'")[0];
-		return row ? JSON.parse(row.value) : undefined;
+		if (!row) return;
+		const value: unknown = JSON.parse(row.value);
+		if (!value || typeof value !== "object" ||
+			!("epoch" in value) || typeof value.epoch !== "number" ||
+			!("opening" in value) || typeof value.opening !== "string" ||
+			!("seq" in value) || typeof value.seq !== "number" ||
+			!("chunks" in value) || !isStringList(value.chunks)) throw Error("Invalid stored rotation list");
+		return {epoch:value.epoch, opening:value.opening, seq:value.seq, chunks:value.chunks};
 	}
 	// Called inside the publication transaction, after checking the socket's current authority.
 	installRotationList(ref: RotationRef) {
@@ -127,15 +142,30 @@ export class ItemStore {
 	}
 	private size(c: Content, file: boolean) {
 		if (!c.head.length || c.head.length > MAX_ENVELOPE || c.chunks.length > MAX_MARK) throw new ContentTooLarge();
+		const sizes = this.chunkSizes(c.chunks);
 		let size = 0;
 		for (const id of c.chunks) {
-			const r = this.chunkSize(id);
-			if (!r) throw new MissingChunk();
-			size += r.size;
+			const s = sizes.get(id);
+			if (s === undefined) throw new MissingChunk();
+			size += s;
 		}
 		// The client enforces the uncompressed file size before sealing.
 		if (file && size > FILE_BYTES + CHUNK_OVERHEAD * c.chunks.length) throw new ContentTooLarge();
 		return size + c.head.length;
+	}
+	private chunkSizes(ids: string[]) {
+		const found = new Map<string, number>();
+		// workerd's SQLite caps a statement at 100 bound parameters; batch inside it.
+		for (let i = 0; i < ids.length; i += 100) {
+			const batch = ids.slice(i, i + 100);
+			const rows = this.query<{ id: string; size: number }>(`SELECT id, length(sealed) size FROM engine_chunks WHERE id IN (${batch.map(() => "?").join(",")})`, ...batch);
+			for (const r of rows) found.set(r.id, r.size);
+		}
+		if (this.moved) for (const id of new Set(ids.filter(id => !found.has(id)))) {
+			const r = this.query<{ size: number }>("SELECT length(envelope) size FROM chunks WHERE name=unhex(?)", id)[0];
+			if (r) found.set(id, r.size);
+		}
+		return found;
 	}
 	put(p: Put, currentEpoch: number, recovery: RecoveryPolicy): { answer: PutAnswer; changed?: Head; capacity?: boolean } {
 		const refuse = (reason: string, head?: Head): { answer: PutAnswer } => ({ answer: { t: "refused", op: p.op, reason, head: head ?? null } });
@@ -199,10 +229,11 @@ export class ItemStore {
 		return (v: {reason:string;rev:number;n:number}, saved: number) =>
 			!expiredVersion(v.reason, saved, now, recovery) || (!v.n && (pins ??= this.pinned(item, fromSeq, false).pins).has(v.rev));
 	}
-	versions(item: string, recovery: RecoveryPolicy) {
+	// The listing runs newest first (rev DESC, n DESC), so a cursor resumes strictly past the row that carried it.
+	versions(item: string, recovery: RecoveryPolicy, after?: VersionKey) {
 		const copies = this.versionRows(item);
 		const visible = this.visible(item, copies.at(-1)?.seq ?? 0, recovery);
-		return copies.filter(v => visible(v, v.at));
+		return copies.filter(v => visible(v, v.at) && (!after || v.rev < after.rev || (v.rev === after.rev && v.n < after.n)));
 	}
 	version(item: string, rev: number, n: number, recovery: RecoveryPolicy) {
 		if (!n) {
@@ -314,7 +345,7 @@ export class ItemStore {
 			this.storage.sql.exec<SnapshotRow>(`SELECT p.* FROM engine_snapshots p JOIN engine_snapshots root USING(id)
 				WHERE p.id=? AND p.part=? AND root.part=0 AND root.pending=0`, id,part);
 		try { for (const r of cursor) yield { id:r.id,epoch:r.epoch,at:r.at,refs:unpackRefs(new Uint8Array(r.refs)),
-			names:new Uint8Array(r.names),chunks:JSON.parse(r.chunks), ...(r.count>1 ? {part:r.part,count:r.count} : {}) }; }
+			names:new Uint8Array(r.names),chunks:readChunks(r.chunks), ...(r.count>1 ? {part:r.part,count:r.count} : {}) }; }
 		finally { this.metrics?.(cursor.rowsRead, cursor.rowsWritten); }
 	}
 	snapshotDelete(id: string) {
@@ -325,7 +356,10 @@ export class ItemStore {
 	}
 	private sweepVersions(now: number, recovery: boolean) {
 		const start = this.query<{value:string}>("SELECT value FROM settings WHERE key='enginePruneFrom'")[0]?.value;
-		const [item, rev, n] = start ? JSON.parse(start) : ["", 0, 0];
+		const cursor: unknown = start ? JSON.parse(start) : ["", 0, 0];
+		if (!Array.isArray(cursor) || typeof cursor[0] !== "string" || typeof cursor[1] !== "number" ||
+			typeof cursor[2] !== "number") throw Error("Invalid stored prune cursor");
+		const [item, rev, n]: [string, number, number] = [cursor[0], cursor[1], cursor[2]];
 		type Entry = {item:string; rev:number; n:number; seq:number; saved:number; reason:string};
 		const batch = this.query<Entry>(`SELECT item,rev,n,seq,saved,reason FROM engine_versions
 			WHERE (item,rev,n)>(?,?,?) ORDER BY item,rev,n LIMIT ?`, item, rev, n, MAX_MARK);

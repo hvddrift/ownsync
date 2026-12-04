@@ -4,16 +4,14 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { build } from "esbuild";
-import { Miniflare, convertV4MiniflareOptions } from "miniflare";
 import { encodeClient, decodeServer, type ClientFrame } from "../src/wire.ts";
+import { benchHarness } from "./itemsHarness.ts";
 
 export const vault = "01".repeat(16), url = "http://workerd.invalid/vault/" + vault, token = new Uint8Array(32);
 export const id = (n: number, len = 32) => n.toString(16).padStart(len, "0");
 export const note = (n: number) => ({ item: id(n), seq: n, inc: id(n), op: id(n), path: id(n, 64), deleted: false, sealed: "YQ==", cut: "Yg==", chunks: [] as string[] });
 export async function harness(options: { legacySource?: string; fixture?: "empty" | "saved"; targets?: string[] } = {}) {
 	const tmp = mkdtempSync(join(tmpdir(), "ownsync-move-"));
-	const codec = (await build({ entryPoints: [resolve("src/itemsCodec.ts")], format: "esm", bundle: true, write: false })).outputFiles[0]!.contents;
-	const { encodeItemClient, decodeItemServer } = await import("data:text/javascript;base64," + Buffer.from(codec).toString("base64"));
 	const script = (await build({
 		stdin: {
 			contents: `
@@ -25,6 +23,9 @@ export class Vault extends Base {
     writes=0;
     constructor(ctx,env){ super(ctx,env); const sql=ctx.storage.sql, exec=sql.exec.bind(sql);
         sql.exec=(...args)=>{const r=exec(...args);this.writes+=r.rowsWritten;return r;}; }
+    // The production Vault has no alarm handler any more (plan 010 removed its multipart alarm), but this
+    // harness still sets one below to prove a move's publish clears a stale stored alarm.
+    async alarm(): Promise<void> {}
     async webSocketMessage(ws,msg) { if(step && new Uint8Array(msg)[0]===3) now+=step; return super.webSocketMessage(ws,msg); }
     async fetch(req){
         const path=new URL(req.url).pathname;
@@ -49,22 +50,27 @@ export class Vault extends Base {
         return super.fetch(req);
     }
 }
-export default {fetch(req,env){const path=new URL(req.url).pathname; if(!path.endsWith("/test")) return worker.fetch(req,env); const id=path.split("/")[2];return env.VAULT.get(env.VAULT.idFromName(id)).fetch(req)}}`, resolveDir: process.cwd(), loader: "ts"
+export default {fetch(req,env){const path=new URL(req.url).pathname; if(!path.endsWith("/test")) return worker.fetch(req,env); const id=path.split("/")[2];return env.VAULT.get(env.VAULT.idFromName(id)).fetch(req)}}`,
+			resolveDir: process.cwd(), loader: "ts"
 		},
 		nodePaths: [resolve("node_modules")], bundle: true, format: "esm", external: ["cloudflare:workers"], write: false
 	})).outputFiles[0]!.text;
 	let incarnation = 0;
 	let date = Date.UTC(2026,1,1);
-	const opts = () => convertV4MiniflareOptions({
-		modules: true, compatibilityDate: "2026-03-02", host: "0.0.0.0",
-		isolatedResourcePersistencePath: join(tmp, "sqlite"), script: script.replace('"MOVE_TEST_DATE"', String(date)) + "\n// process " + (++incarnation), bindings: { SETUP_KEY: "move-test-setup-key", CF_VERSION_METADATA: { timestamp: new Date(date).toISOString() } },
-		durableObjects: { VAULT: { className: "Vault", useSQLite: true }, OWNER: { className: "Owner", useSQLite: true } }
+	// extra and transform are applied at every (re)start, so a moved clock or a restart count
+	// is picked up exactly as the old inline options function did.
+	const bench = await benchHarness({ script }, {
+		durableObjects: { VAULT: { className: "Vault", useSQLite: true }, OWNER: { className: "Owner", useSQLite: true } },
+		extra: () => ({ host: "0.0.0.0", isolatedResourcePersistencePath: join(tmp, "sqlite"),
+			bindings: { SETUP_KEY: "move-test-setup-key", CF_VERSION_METADATA: { timestamp: new Date(date).toISOString() } } }),
+		transform: (base) => base.replace('"MOVE_TEST_DATE"', String(date)) + "\n// process " + (++incarnation),
 	});
-	const mf = new Miniflare(opts());
+	const { mf, codec } = bench;
+	const { encodeItemClient, decodeItemServer } = codec;
 	const origin = "https://workerd.invalid";
 	let cookie = "";
 	const json = async (path: string, b: unknown, target = url) => (await mf.dispatchFetch(target + path, { method: "POST", body: JSON.stringify(b) })).json() as Promise<any>;
-	const restart = () => mf.setOptions(opts());
+	const restart = () => bench.restart();
 	if (!options.legacySource) {
 		const fixture = (name: string) => readFileSync(new URL("./fixtures/move-0.2.6/" + name + ".sql", import.meta.url),"utf8");
 		const restore = fixture("schema") + fixture(options.fixture ?? "empty");
